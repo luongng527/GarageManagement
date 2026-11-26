@@ -164,7 +164,7 @@ async function preloadCaches() {
     api('GET', '/api/customers').catch(() => []),
     api('GET', '/api/services').catch(() => []),
     api('GET', '/api/parts').catch(() => []),
-    api('GET', '/api/users').catch(() => []),
+    currentUser && currentUser.role === 'quan_ly' ? api('GET', '/api/users').catch(() => []) : Promise.resolve([]),
   ]);
 }
 
@@ -588,11 +588,11 @@ async function loadParts(lowOnly = false) {
         <td class="text-muted">${p.min_stock}</td>
         <td>${statusBadgeStr}</td>
         <td>
-          <div class="td-actions">
+          ${currentUser && currentUser.role === 'quan_ly' ? `<div class="td-actions">
             <button class="btn btn-success btn-sm" onclick="openRestockModal(${p.id},'${p.name.replace(/'/g,"\\'")}')"><i class="fas fa-plus"></i> Nhập</button>
             <button class="btn btn-ghost btn-sm btn-icon" onclick="openPartModal(${p.id})"><i class="fas fa-edit"></i></button>
             <button class="btn btn-danger btn-sm btn-icon" onclick="deletePart(${p.id},'${p.name.replace(/'/g,"\\'")}')"><i class="fas fa-trash"></i></button>
-          </div>
+          </div>` : ''}
         </td>
       </tr>`;
   }).join('');
@@ -730,13 +730,21 @@ async function viewOrderDetail(id) {
 
   $('order-detail-title').textContent = `Phiếu PS${String(order.id).padStart(4,'0')} — ${order.plate}`;
   const canEdit = !['da_thanh_toan','huy'].includes(order.status);
+  // Chỉ phiếu Tiếp nhận / Đang sửa mới được thêm, xoá dịch vụ và phụ tùng
+  const canEditItems = ['tiep_nhan','dang_sua'].includes(order.status);
+  // Các trạng thái được phép chuyển tới từ trạng thái hiện tại (khớp backend)
+  const nextStatuses = {
+    tiep_nhan:  ['dang_sua','huy'],
+    dang_sua:   ['hoan_thanh','huy'],
+    hoan_thanh: ['dang_sua','huy'],
+  }[order.status] || [];
 
   const statusOptions = [
     ['tiep_nhan','Tiếp nhận'],
     ['dang_sua','Đang sửa'],
     ['hoan_thanh','Hoàn thành'],
     ['huy','Hủy'],
-  ];
+  ].filter(([v]) => v === order.status || nextStatuses.includes(v));
 
   $('order-detail-body').innerHTML = `
     <div class="order-detail-layout">
@@ -771,18 +779,18 @@ async function viewOrderDetail(id) {
         <div class="card" style="margin-bottom:16px">
           <div class="card-header">
             <span class="card-title">Dịch vụ sử dụng</span>
-            ${canEdit ? `<button class="btn btn-primary btn-sm" onclick="openAddServiceToOrder(${order.id})"><i class="fas fa-plus"></i> Thêm</button>` : ''}
+            ${canEditItems ? `<button class="btn btn-primary btn-sm" onclick="openAddServiceToOrder(${order.id})"><i class="fas fa-plus"></i> Thêm</button>` : ''}
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Dịch vụ</th><th>Kỹ thuật viên</th><th>Đơn giá</th><th>Thành tiền</th>${canEdit ? '<th></th>' : ''}</tr></thead>
+              <thead><tr><th>Dịch vụ</th><th>Kỹ thuật viên</th><th>Đơn giá</th><th>Thành tiền</th>${canEditItems ? '<th></th>' : ''}</tr></thead>
               <tbody>${order.services.length ? order.services.map(s => `
                 <tr>
                   <td>${s.service_name}</td>
                   <td class="text-muted">${order.staff_name || '—'}</td>
                   <td class="amount">${fmt(s.price_at_time)}</td>
                   <td class="amount text-accent font-bold">${fmt(s.price_at_time * s.qty)}</td>
-                  ${canEdit ? `<td><button class="btn btn-danger btn-sm btn-icon" onclick="removeServiceFromOrder(${order.id},${s.id})"><i class="fas fa-times"></i></button></td>` : ''}
+                  ${canEditItems ? `<td><button class="btn btn-danger btn-sm btn-icon" onclick="removeServiceFromOrder(${order.id},${s.id})"><i class="fas fa-times"></i></button></td>` : ''}
                 </tr>`).join('')
                 : `<tr><td colspan="5" class="text-center text-muted" style="padding:16px">Chưa có dịch vụ</td></tr>`}
               </tbody>
@@ -794,18 +802,18 @@ async function viewOrderDetail(id) {
         <div class="card">
           <div class="card-header">
             <span class="card-title">Phụ tùng sử dụng</span>
-            ${canEdit ? `<button class="btn btn-primary btn-sm" onclick="openAddPartToOrder(${order.id})"><i class="fas fa-plus"></i> Thêm</button>` : ''}
+            ${canEditItems ? `<button class="btn btn-primary btn-sm" onclick="openAddPartToOrder(${order.id})"><i class="fas fa-plus"></i> Thêm</button>` : ''}
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Phụ tùng</th><th>SL</th><th>Đơn giá</th><th>Thành tiền</th>${canEdit ? '<th></th>' : ''}</tr></thead>
+              <thead><tr><th>Phụ tùng</th><th>SL</th><th>Đơn giá</th><th>Thành tiền</th>${canEditItems ? '<th></th>' : ''}</tr></thead>
               <tbody>${order.parts.length ? order.parts.map(p => `
                 <tr>
                   <td>${p.part_name} <span class="text-muted">(${p.unit})</span></td>
                   <td>${p.qty}</td>
                   <td class="amount">${fmt(p.price_at_time)}</td>
                   <td class="amount text-accent font-bold">${fmt(p.price_at_time * p.qty)}</td>
-                  ${canEdit ? `<td><button class="btn btn-danger btn-sm btn-icon" onclick="removePartFromOrder(${order.id},${p.id})"><i class="fas fa-times"></i></button></td>` : ''}
+                  ${canEditItems ? `<td><button class="btn btn-danger btn-sm btn-icon" onclick="removePartFromOrder(${order.id},${p.id})"><i class="fas fa-times"></i></button></td>` : ''}
                 </tr>`).join('')
                 : `<tr><td colspan="5" class="text-center text-muted" style="padding:16px">Chưa có phụ tùng</td></tr>`}
               </tbody>
@@ -997,6 +1005,10 @@ async function createInvoice() {
 }
 window.createInvoice = createInvoice;
 
+function paymentLabel(method) {
+  return ({ tien_mat: '💵 Tiền mặt', chuyen_khoan: '🏦 Chuyển khoản', the: '💳 Thẻ' })[method] || method;
+}
+
 async function loadInvoices() {
   const orders = await api('GET', '/api/repair-orders?status=da_thanh_toan').catch(() => []);
   const tbody = $('invoice-table');
@@ -1014,7 +1026,7 @@ async function loadInvoices() {
       <td class="amount">${fmt(r.invoice.parts_total)}</td>
       <td class="amount text-red">${r.invoice.discount ? fmt(r.invoice.discount) : '—'}</td>
       <td class="amount text-accent font-bold">${fmt(r.invoice.total)}</td>
-      <td>${r.invoice.payment_method === 'tien_mat' ? '💵 Tiền mặt' : '🏦 Chuyển khoản'}</td>
+      <td>${paymentLabel(r.invoice.payment_method)}</td>
       <td class="text-muted" style="font-size:12px">${fmtDate(r.invoice.paid_at)}</td>
       <td onclick="event.stopPropagation()">
         <button class="btn btn-ghost btn-sm btn-icon" onclick="viewInvoiceDetail(${r.invoice.id})"><i class="fas fa-eye"></i></button>
@@ -1033,7 +1045,7 @@ async function viewInvoiceDetail(id) {
         <div class="detail-item"><label>Khách hàng</label><span>${inv.customer_name}</span></div>
         <div class="detail-item"><label>SĐT</label><span class="text-mono">${inv.customer_phone}</span></div>
         <div class="detail-item"><label>Xe</label><span><span class="plate-badge">${inv.plate}</span> ${inv.brand} ${inv.model}</span></div>
-        <div class="detail-item"><label>Thanh toán</label><span>${inv.payment_method === 'tien_mat' ? '💵 Tiền mặt' : '🏦 Chuyển khoản'}</span></div>
+        <div class="detail-item"><label>Thanh toán</label><span>${paymentLabel(inv.payment_method)}</span></div>
         <div class="detail-item"><label>Nhân viên lập HĐ</label><span>${inv.created_by_name || '—'}</span></div>
         <div class="detail-item"><label>Ngày thanh toán</label><span>${fmtDateTime(inv.paid_at)}</span></div>
       </div>

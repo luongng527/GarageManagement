@@ -6,15 +6,20 @@
 
 'use strict';
 
-const express = require('express');
-const cors = require('cors');
-const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
+const express  = require('express');
+const cors     = require('cors');
+const bcrypt   = require('bcryptjs');
+const jwt      = require('jsonwebtoken');
 const { Pool } = require('pg');
 
-const app = express();
+const app  = express();
 const PORT = process.env.PORT || 3000;
+// Khoá ký JWT. NÊN đặt biến môi trường JWT_SECRET (Render → Environment).
+// Bản demo chỉ cảnh báo để server không bị dừng nếu chưa đặt; khoá mặc định không an toàn.
 const JWT_SECRET = process.env.JWT_SECRET || 'autocare_dev_secret_change_me';
+if (!process.env.JWT_SECRET) {
+  console.warn('⚠️  Chưa đặt JWT_SECRET: đang dùng khoá mặc định, hãy đặt biến này trong Environment của Render.');
+}
 
 // ── Middleware ────────────────────────────────────────────────
 app.use(cors());
@@ -42,6 +47,97 @@ function auth(req, res, next) {
 function adminOnly(req, res, next) {
   if (req.user.role !== 'quan_ly') return res.status(403).json({ error: 'Không có quyền' });
   next();
+}
+
+// ── Helpers: lỗi nghiệp vụ & kiểm tra dữ liệu đầu vào ─────────
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+function sendError(res, e) {
+  if (e instanceof HttpError) return res.status(e.status).json({ error: e.message });
+  res.status(500).json({ error: e.message });
+}
+
+// Lỗi khi xoá: bản ghi đang được dùng ở bảng khác (khoá ngoại) → 400 thay vì 500 lộ lỗi CSDL
+function sendDeleteError(res, e, inUseMessage) {
+  if (e.code === '23503') return res.status(400).json({ error: inUseMessage });
+  if (e.code === '22P02') return res.status(400).json({ error: 'Mã không hợp lệ' });
+  res.status(500).json({ error: e.message });
+}
+
+// Chạy fn trong 1 transaction; lỗi bất kỳ → ROLLBACK rồi ném lại cho handler
+async function inTransaction(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+// id hợp lệ: số nguyên dương nằm trong miền INTEGER của PostgreSQL
+function isId(v) {
+  if (typeof v === 'boolean' || v === null || v === '') return false;
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 && n <= 2147483647;
+}
+
+// Số lượng: số nguyên dương. Không gửi (undefined) thì dùng defaultValue nếu có.
+function toPositiveInt(value, defaultValue) {
+  if (value === undefined && defaultValue !== undefined) return defaultValue;
+  const numeric = typeof value === 'number' ||
+    (typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value.trim()));
+  if (!numeric) throw new HttpError(400, 'Số lượng không hợp lệ');
+  const n = Number(value);
+  if (!Number.isInteger(n)) throw new HttpError(400, 'Số lượng phải là số nguyên');
+  if (n <= 0 || n > 1000000) throw new HttpError(400, 'Số lượng không hợp lệ');
+  return n;
+}
+
+// Số tiền: trả về số, hoặc NaN nếu không phải số hợp lệ
+function toAmount(value) {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value.trim())) return Number(value);
+  return NaN;
+}
+
+// ── Quy tắc trạng thái phiếu sửa chữa ─────────────────────────
+// da_thanh_toan chỉ được đặt khi lập hoá đơn (POST /api/invoices), không đổi tay.
+const ORDER_TRANSITIONS = {
+  tiep_nhan:     ['dang_sua', 'huy'],
+  dang_sua:      ['hoan_thanh', 'huy'],
+  hoan_thanh:    ['dang_sua', 'huy'],
+  da_thanh_toan: [],
+  huy:           [],
+};
+const ORDER_EDITABLE = ['tiep_nhan', 'dang_sua'];
+const STATUS_LABEL = {
+  tiep_nhan: 'Tiếp nhận', dang_sua: 'Đang sửa', hoan_thanh: 'Hoàn thành',
+  da_thanh_toan: 'Đã thanh toán', huy: 'Huỷ',
+};
+const PAYMENT_METHODS = ['tien_mat', 'chuyen_khoan', 'the'];
+
+// Khoá và lấy phiếu trong transaction; 404 nếu không có
+async function getOrderForUpdate(client, orderId) {
+  if (!isId(orderId)) throw new HttpError(404, 'Phiếu không tồn tại');
+  const { rows } = await client.query(
+    `SELECT id, status FROM repair_orders WHERE id = $1 FOR UPDATE`, [orderId]
+  );
+  if (!rows[0]) throw new HttpError(404, 'Phiếu không tồn tại');
+  return rows[0];
+}
+
+function assertEditable(order) {
+  if (!ORDER_EDITABLE.includes(order.status)) {
+    throw new HttpError(400, `Phiếu đang ở trạng thái "${STATUS_LABEL[order.status]}", không thể chỉnh sửa dịch vụ/phụ tùng`);
+  }
 }
 
 // ── DB Init ───────────────────────────────────────────────────
@@ -219,7 +315,7 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 // ── USERS / STAFF ─────────────────────────────────────────────
-app.get('/api/users', auth, async (req, res) => {
+app.get('/api/users', auth, adminOnly, async (req, res) => {
   try {
     const { rows } = await pool.query(
       `SELECT id, username, full_name, role, phone, created_at FROM users ORDER BY id`
@@ -268,7 +364,7 @@ app.delete('/api/users/:id', auth, adminOnly, async (req, res) => {
     if (Number(req.params.id) === req.user.id) return res.status(400).json({ error: 'Không thể xóa chính mình' });
     await pool.query(`DELETE FROM users WHERE id = $1`, [req.params.id]);
     res.json({ message: 'Đã xóa' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { sendDeleteError(res, e, 'Nhân viên đã tạo phiếu sửa chữa hoặc hóa đơn, không thể xóa'); }
 });
 
 // ── CUSTOMERS ────────────────────────────────────────────────
@@ -322,7 +418,7 @@ app.delete('/api/customers/:id', auth, async (req, res) => {
   try {
     await pool.query(`DELETE FROM customers WHERE id = $1`, [req.params.id]);
     res.json({ message: 'Đã xóa' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { sendDeleteError(res, e, 'Khách hàng đang có phiếu sửa chữa hoặc lịch hẹn, không thể xóa'); }
 });
 
 // ── VEHICLES ──────────────────────────────────────────────────
@@ -337,7 +433,7 @@ app.get('/api/vehicles', auth, async (req, res) => {
     `;
     const params = [];
     if (customer_id) { params.push(customer_id); query += ` AND v.customer_id = $${params.length}`; }
-    if (search) { params.push(`%${search}%`); query += ` AND (v.plate ILIKE $${params.length} OR v.brand ILIKE $${params.length} OR c.name ILIKE $${params.length})`; }
+    if (search)      { params.push(`%${search}%`); query += ` AND (v.plate ILIKE $${params.length} OR v.brand ILIKE $${params.length} OR c.name ILIKE $${params.length})`; }
     query += ' ORDER BY v.created_at DESC';
     const { rows } = await pool.query(query, params);
     res.json(rows);
@@ -374,7 +470,7 @@ app.delete('/api/vehicles/:id', auth, async (req, res) => {
   try {
     await pool.query(`DELETE FROM vehicles WHERE id = $1`, [req.params.id]);
     res.json({ message: 'Đã xóa' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { sendDeleteError(res, e, 'Xe đang có phiếu sửa chữa hoặc lịch hẹn, không thể xóa'); }
 });
 
 // ── SERVICES ──────────────────────────────────────────────────
@@ -412,7 +508,7 @@ app.delete('/api/services/:id', auth, adminOnly, async (req, res) => {
   try {
     await pool.query(`DELETE FROM services WHERE id = $1`, [req.params.id]);
     res.json({ message: 'Đã xóa' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { sendDeleteError(res, e, 'Dịch vụ đã được dùng trong phiếu sửa chữa, không thể xóa (hãy chuyển sang tạm ngưng)'); }
 });
 
 // ── PARTS ────────────────────────────────────────────────────
@@ -423,10 +519,12 @@ app.get('/api/parts', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/parts', auth, async (req, res) => {
+app.post('/api/parts', auth, adminOnly, async (req, res) => {
   try {
     const { name, unit, price, stock_qty, min_stock } = req.body;
     if (!name || price == null) return res.status(400).json({ error: 'Thiếu thông tin' });
+    const priceNum = toAmount(price);
+    if (!Number.isFinite(priceNum) || priceNum < 0) return res.status(400).json({ error: 'Giá không hợp lệ' });
     const { rows } = await pool.query(
       `INSERT INTO parts (name, unit, price, stock_qty, min_stock) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
       [name, unit || 'cái', price, stock_qty || 0, min_stock || 5]
@@ -435,7 +533,7 @@ app.post('/api/parts', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.put('/api/parts/:id', auth, async (req, res) => {
+app.put('/api/parts/:id', auth, adminOnly, async (req, res) => {
   try {
     const { name, unit, price, stock_qty, min_stock } = req.body;
     await pool.query(
@@ -446,21 +544,23 @@ app.put('/api/parts/:id', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.delete('/api/parts/:id', auth, async (req, res) => {
+app.delete('/api/parts/:id', auth, adminOnly, async (req, res) => {
   try {
     await pool.query(`DELETE FROM parts WHERE id = $1`, [req.params.id]);
     res.json({ message: 'Đã xóa' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    if (e.code === '23503') return res.status(400).json({ error: 'Phụ tùng đang được sử dụng trong phiếu sửa chữa, không thể xóa' });
+    res.status(500).json({ error: e.message });
+  }
 });
 
-// Nhập kho
-app.post('/api/parts/:id/restock', auth, async (req, res) => {
+// Nhập kho (chỉ Quản lý)
+app.post('/api/parts/:id/restock', auth, adminOnly, async (req, res) => {
   try {
-    const { qty } = req.body;
-    if (!qty || qty <= 0) return res.status(400).json({ error: 'Số lượng không hợp lệ' });
+    const qty = toPositiveInt(req.body.qty);
     await pool.query(`UPDATE parts SET stock_qty = stock_qty + $1 WHERE id = $2`, [qty, req.params.id]);
     res.json({ message: `Đã nhập thêm ${qty} vào kho` });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { sendError(res, e); }
 });
 
 // ── REPAIR ORDERS ────────────────────────────────────────────
@@ -480,7 +580,7 @@ app.get('/api/repair-orders', auth, async (req, res) => {
     `;
     const params = [];
     if (status) { params.push(status); query += ` AND ro.status = $${params.length}`; }
-    if (search) { params.push(`%${search}%`); query += ` AND (v.plate ILIKE $${params.length} OR c.name ILIKE $${params.length})`; }
+    if (search)  { params.push(`%${search}%`); query += ` AND (v.plate ILIKE $${params.length} OR c.name ILIKE $${params.length})`; }
     query += ' ORDER BY ro.created_at DESC';
     const { rows } = await pool.query(query, params);
     res.json(rows);
@@ -530,10 +630,22 @@ app.post('/api/repair-orders', auth, async (req, res) => {
   try {
     const { customer_id, vehicle_id, staff_id, initial_condition, note } = req.body;
     if (!customer_id || !vehicle_id) return res.status(400).json({ error: 'Thiếu thông tin' });
+    if (!isId(customer_id) || !isId(vehicle_id)) return res.status(400).json({ error: 'Mã khách hàng hoặc mã xe không hợp lệ' });
+
+    const { rows: cust } = await pool.query(`SELECT id FROM customers WHERE id = $1`, [customer_id]);
+    if (!cust[0]) return res.status(404).json({ error: 'Khách hàng không tồn tại' });
+
+    const { rows: veh } = await pool.query(`SELECT customer_id FROM vehicles WHERE id = $1`, [vehicle_id]);
+    if (!veh[0]) return res.status(404).json({ error: 'Xe không tồn tại' });
+    if (veh[0].customer_id !== Number(customer_id)) {
+      return res.status(400).json({ error: 'Xe không thuộc khách hàng được chọn' });
+    }
+
+    // Không chọn nhân viên → mặc định là người đang đăng nhập
     const { rows } = await pool.query(`
       INSERT INTO repair_orders (customer_id, vehicle_id, staff_id, initial_condition, note)
       VALUES ($1,$2,$3,$4,$5) RETURNING id
-    `, [customer_id, vehicle_id, staff_id || null, initial_condition || null, note || null]);
+    `, [customer_id, vehicle_id, staff_id || req.user.id, initial_condition || null, note || null]);
     res.json({ id: rows[0].id, message: 'Tạo phiếu sửa chữa thành công' });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -541,130 +653,197 @@ app.post('/api/repair-orders', auth, async (req, res) => {
 app.put('/api/repair-orders/:id/status', auth, async (req, res) => {
   try {
     const { status } = req.body;
-    await pool.query(
-      `UPDATE repair_orders SET status=$1, updated_at=NOW() WHERE id=$2`,
-      [status, req.params.id]
-    );
+    if (!status) return res.status(400).json({ error: 'Thiếu thông tin' });
+    if (!Object.keys(ORDER_TRANSITIONS).includes(status)) {
+      return res.status(400).json({ error: 'Trạng thái không hợp lệ' });
+    }
+
+    await inTransaction(async client => {
+      const order = await getOrderForUpdate(client, req.params.id);
+      if (order.status === status) return; // không đổi → bỏ qua
+
+      if (!ORDER_TRANSITIONS[order.status].includes(status)) {
+        throw new HttpError(400,
+          `Không thể chuyển phiếu từ "${STATUS_LABEL[order.status]}" sang "${STATUS_LABEL[status]}"`);
+      }
+
+      // Huỷ phiếu → hoàn trả toàn bộ phụ tùng đã trừ kho
+      if (status === 'huy') {
+        await client.query(`
+          UPDATE parts p SET stock_qty = p.stock_qty + op.qty
+          FROM (SELECT part_id, SUM(qty)::int AS qty FROM order_parts WHERE order_id = $1 GROUP BY part_id) op
+          WHERE p.id = op.part_id
+        `, [order.id]);
+      }
+
+      await client.query(
+        `UPDATE repair_orders SET status=$1, updated_at=NOW() WHERE id=$2`,
+        [status, order.id]
+      );
+    });
     res.json({ message: 'Đã cập nhật trạng thái' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { sendError(res, e); }
 });
 
 // Thêm dịch vụ vào phiếu
 app.post('/api/repair-orders/:id/services', auth, async (req, res) => {
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const { service_id, qty } = req.body;
-    const { rows: svc } = await client.query(`SELECT price FROM services WHERE id = $1`, [service_id]);
-    if (!svc[0]) throw new Error('Dịch vụ không tồn tại');
-    await client.query(
-      `INSERT INTO order_services (order_id, service_id, qty, price_at_time) VALUES ($1,$2,$3,$4)`,
-      [req.params.id, service_id, qty || 1, svc[0].price]
-    );
-    await recalcOrderTotal(client, req.params.id);
-    await client.query('COMMIT');
+    const { service_id } = req.body;
+    if (service_id === undefined || service_id === null || service_id === '') {
+      return res.status(400).json({ error: 'Thiếu thông tin' });
+    }
+    const qty = toPositiveInt(req.body.qty, 1);
+
+    await inTransaction(async client => {
+      const order = await getOrderForUpdate(client, req.params.id);
+      assertEditable(order);
+
+      const { rows: svc } = isId(service_id)
+        ? await client.query(`SELECT price, active FROM services WHERE id = $1`, [service_id])
+        : { rows: [] };
+      if (!svc[0]) throw new HttpError(404, 'Dịch vụ không tồn tại');
+      if (!svc[0].active) throw new HttpError(400, 'Dịch vụ đã tạm ngưng, không thể thêm vào phiếu');
+
+      await client.query(
+        `INSERT INTO order_services (order_id, service_id, qty, price_at_time) VALUES ($1,$2,$3,$4)`,
+        [order.id, service_id, qty, svc[0].price]
+      );
+      await recalcOrderTotal(client, order.id);
+    });
     res.json({ message: 'Đã thêm dịch vụ' });
-  } catch (e) {
-    await client.query('ROLLBACK');
-    res.status(500).json({ error: e.message });
-  } finally { client.release(); }
+  } catch (e) { sendError(res, e); }
 });
 
 // Xóa dịch vụ khỏi phiếu
 app.delete('/api/repair-orders/:id/services/:sid', auth, async (req, res) => {
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    await client.query(`DELETE FROM order_services WHERE id=$1 AND order_id=$2`, [req.params.sid, req.params.id]);
-    await recalcOrderTotal(client, req.params.id);
-    await client.query('COMMIT');
+    await inTransaction(async client => {
+      const order = await getOrderForUpdate(client, req.params.id);
+      assertEditable(order);
+      if (isId(req.params.sid)) {
+        await client.query(`DELETE FROM order_services WHERE id=$1 AND order_id=$2`, [req.params.sid, order.id]);
+      }
+      await recalcOrderTotal(client, order.id);
+    });
     res.json({ message: 'Đã xóa' });
-  } catch (e) {
-    await client.query('ROLLBACK');
-    res.status(500).json({ error: e.message });
-  } finally { client.release(); }
+  } catch (e) { sendError(res, e); }
 });
 
-// Thêm phụ tùng vào phiếu
+// Thêm phụ tùng vào phiếu (trừ kho)
 app.post('/api/repair-orders/:id/parts', auth, async (req, res) => {
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const { part_id, qty } = req.body;
-    const { rows: part } = await client.query(`SELECT price, stock_qty FROM parts WHERE id = $1`, [part_id]);
-    if (!part[0]) throw new Error('Phụ tùng không tồn tại');
-    if (part[0].stock_qty < qty) throw new Error(`Không đủ tồn kho (còn ${part[0].stock_qty})`);
-    await client.query(
-      `INSERT INTO order_parts (order_id, part_id, qty, price_at_time) VALUES ($1,$2,$3,$4)`,
-      [req.params.id, part_id, qty || 1, part[0].price]
-    );
-    await client.query(`UPDATE parts SET stock_qty = stock_qty - $1 WHERE id = $2`, [qty, part_id]);
-    await recalcOrderTotal(client, req.params.id);
-    await client.query('COMMIT');
+    const { part_id } = req.body;
+    if (part_id === undefined || part_id === null || part_id === '') {
+      return res.status(400).json({ error: 'Thiếu thông tin' });
+    }
+    const qty = toPositiveInt(req.body.qty, 1);
+
+    await inTransaction(async client => {
+      const order = await getOrderForUpdate(client, req.params.id);
+      assertEditable(order);
+
+      // Khoá dòng phụ tùng để 2 phiếu cùng lấy hàng không làm tồn kho âm
+      const { rows: part } = isId(part_id)
+        ? await client.query(`SELECT price, stock_qty FROM parts WHERE id = $1 FOR UPDATE`, [part_id])
+        : { rows: [] };
+      if (!part[0]) throw new HttpError(404, 'Phụ tùng không tồn tại');
+      if (part[0].stock_qty < qty) throw new HttpError(400, `Không đủ tồn kho (còn ${part[0].stock_qty})`);
+
+      await client.query(
+        `INSERT INTO order_parts (order_id, part_id, qty, price_at_time) VALUES ($1,$2,$3,$4)`,
+        [order.id, part_id, qty, part[0].price]
+      );
+      await client.query(`UPDATE parts SET stock_qty = stock_qty - $1 WHERE id = $2`, [qty, part_id]);
+      await recalcOrderTotal(client, order.id);
+    });
     res.json({ message: 'Đã thêm phụ tùng' });
-  } catch (e) {
-    await client.query('ROLLBACK');
-    res.status(500).json({ error: e.message });
-  } finally { client.release(); }
+  } catch (e) { sendError(res, e); }
 });
 
 // Xóa phụ tùng khỏi phiếu (hoàn kho)
 app.delete('/api/repair-orders/:id/parts/:pid', auth, async (req, res) => {
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const { rows } = await client.query(
-      `SELECT part_id, qty FROM order_parts WHERE id=$1 AND order_id=$2`,
-      [req.params.pid, req.params.id]
-    );
-    if (rows[0]) {
-      await client.query(`UPDATE parts SET stock_qty = stock_qty + $1 WHERE id = $2`, [rows[0].qty, rows[0].part_id]);
-      await client.query(`DELETE FROM order_parts WHERE id = $1`, [req.params.pid]);
-      await recalcOrderTotal(client, req.params.id);
-    }
-    await client.query('COMMIT');
+    await inTransaction(async client => {
+      const order = await getOrderForUpdate(client, req.params.id);
+      assertEditable(order);
+      const { rows } = isId(req.params.pid)
+        ? await client.query(`SELECT part_id, qty FROM order_parts WHERE id=$1 AND order_id=$2`, [req.params.pid, order.id])
+        : { rows: [] };
+      if (rows[0]) {
+        await client.query(`UPDATE parts SET stock_qty = stock_qty + $1 WHERE id = $2`, [rows[0].qty, rows[0].part_id]);
+        await client.query(`DELETE FROM order_parts WHERE id = $1`, [req.params.pid]);
+        await recalcOrderTotal(client, order.id);
+      }
+    });
     res.json({ message: 'Đã xóa' });
-  } catch (e) {
-    await client.query('ROLLBACK');
-    res.status(500).json({ error: e.message });
-  } finally { client.release(); }
+  } catch (e) { sendError(res, e); }
 });
 
 // ── INVOICES ─────────────────────────────────────────────────
 app.post('/api/invoices', auth, async (req, res) => {
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
     const { repair_order_id, discount, payment_method } = req.body;
+    if (repair_order_id === undefined || repair_order_id === null || repair_order_id === '') {
+      return res.status(400).json({ error: 'Thiếu thông tin' });
+    }
 
-    const { rows: svcRows } = await client.query(
-      `SELECT COALESCE(SUM(price_at_time * qty), 0) AS total FROM order_services WHERE order_id = $1`,
-      [repair_order_id]
-    );
-    const { rows: partRows } = await client.query(
-      `SELECT COALESCE(SUM(price_at_time * qty), 0) AS total FROM order_parts WHERE order_id = $1`,
-      [repair_order_id]
-    );
-    const svcTotal = Number(svcRows[0].total);
-    const partTotal = Number(partRows[0].total);
-    const disc = Number(discount) || 0;
-    const total = svcTotal + partTotal - disc;
+    // Giảm giá: không gửi = 0; nếu gửi phải là số nguyên không âm
+    let disc = 0;
+    if (discount !== undefined && discount !== null && discount !== '') {
+      disc = toAmount(discount);
+      if (!Number.isInteger(disc) || disc < 0) {
+        return res.status(400).json({ error: 'Giảm giá không hợp lệ' });
+      }
+    }
 
-    const { rows } = await client.query(`
-      INSERT INTO invoices (repair_order_id, service_total, parts_total, discount, total, payment_method, created_by)
-      VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id
-    `, [repair_order_id, svcTotal, partTotal, disc, total, payment_method || 'tien_mat', req.user.id]);
+    const method = payment_method || 'tien_mat';
+    if (!PAYMENT_METHODS.includes(method)) {
+      return res.status(400).json({ error: 'Phương thức thanh toán không hợp lệ' });
+    }
 
-    await client.query(
-      `UPDATE repair_orders SET status='da_thanh_toan', updated_at=NOW() WHERE id=$1`,
-      [repair_order_id]
-    );
-    await client.query('COMMIT');
-    res.json({ id: rows[0].id, total, message: 'Tạo hóa đơn thành công' });
+    const result = await inTransaction(async client => {
+      const order = await getOrderForUpdate(client, repair_order_id);
+
+      const { rows: existing } = await client.query(
+        `SELECT id FROM invoices WHERE repair_order_id = $1`, [order.id]
+      );
+      if (existing[0] || order.status === 'da_thanh_toan') {
+        throw new HttpError(400, 'Phiếu đã được thanh toán');
+      }
+      if (order.status === 'huy') throw new HttpError(400, 'Phiếu đã huỷ, không thể lập hóa đơn');
+      if (order.status !== 'hoan_thanh') {
+        throw new HttpError(400, 'Chỉ lập hóa đơn cho phiếu đã hoàn thành');
+      }
+
+      const { rows: svcRows } = await client.query(
+        `SELECT COALESCE(SUM(price_at_time * qty), 0) AS total FROM order_services WHERE order_id = $1`,
+        [order.id]
+      );
+      const { rows: partRows } = await client.query(
+        `SELECT COALESCE(SUM(price_at_time * qty), 0) AS total FROM order_parts WHERE order_id = $1`,
+        [order.id]
+      );
+      const svcTotal  = Number(svcRows[0].total);
+      const partTotal = Number(partRows[0].total);
+      if (disc > svcTotal + partTotal) throw new HttpError(400, 'Giảm giá không được vượt quá tổng tiền');
+      const total = svcTotal + partTotal - disc;
+
+      const { rows } = await client.query(`
+        INSERT INTO invoices (repair_order_id, service_total, parts_total, discount, total, payment_method, created_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id
+      `, [order.id, svcTotal, partTotal, disc, total, method, req.user.id]);
+
+      await client.query(
+        `UPDATE repair_orders SET status='da_thanh_toan', updated_at=NOW() WHERE id=$1`,
+        [order.id]
+      );
+      return { id: rows[0].id, total };
+    });
+    res.json({ ...result, message: 'Tạo hóa đơn thành công' });
   } catch (e) {
-    await client.query('ROLLBACK');
-    res.status(500).json({ error: e.message });
-  } finally { client.release(); }
+    if (e.code === '23505') return res.status(400).json({ error: 'Phiếu đã được thanh toán' });
+    sendError(res, e);
+  }
 });
 
 app.get('/api/invoices/:id', auth, async (req, res) => {
@@ -724,6 +903,23 @@ app.post('/api/appointments', auth, async (req, res) => {
   try {
     const { customer_id, vehicle_id, scheduled_at, note } = req.body;
     if (!customer_id || !scheduled_at) return res.status(400).json({ error: 'Thiếu thông tin' });
+    if (!isId(customer_id) || (vehicle_id && !isId(vehicle_id))) {
+      return res.status(400).json({ error: 'Mã khách hàng hoặc mã xe không hợp lệ' });
+    }
+    if (typeof scheduled_at !== 'string' || Number.isNaN(Date.parse(scheduled_at))) {
+      return res.status(400).json({ error: 'Thời gian hẹn không hợp lệ' });
+    }
+
+    const { rows: cust } = await pool.query(`SELECT id FROM customers WHERE id = $1`, [customer_id]);
+    if (!cust[0]) return res.status(404).json({ error: 'Khách hàng không tồn tại' });
+    if (vehicle_id) {
+      const { rows: veh } = await pool.query(`SELECT customer_id FROM vehicles WHERE id = $1`, [vehicle_id]);
+      if (!veh[0]) return res.status(404).json({ error: 'Xe không tồn tại' });
+      if (veh[0].customer_id !== Number(customer_id)) {
+        return res.status(400).json({ error: 'Xe không thuộc khách hàng được chọn' });
+      }
+    }
+
     const { rows } = await pool.query(`
       INSERT INTO appointments (customer_id, vehicle_id, scheduled_at, note)
       VALUES ($1,$2,$3,$4) RETURNING id
@@ -732,19 +928,46 @@ app.post('/api/appointments', auth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Quy tắc trạng thái lịch hẹn: chờ xác nhận → đã xác nhận → hoàn thành; huỷ được trước khi hoàn thành
+const APPT_TRANSITIONS = {
+  cho_xac_nhan: ['da_xac_nhan', 'huy'],
+  da_xac_nhan:  ['hoan_thanh', 'huy'],
+  hoan_thanh:   [],
+  huy:          [],
+};
+const APPT_LABEL = { cho_xac_nhan: 'Chờ xác nhận', da_xac_nhan: 'Đã xác nhận', hoan_thanh: 'Hoàn thành', huy: 'Hủy' };
+
+async function changeAppointmentStatus(id, status) {
+  if (!isId(id)) throw new HttpError(404, 'Không tìm thấy lịch hẹn');
+  return inTransaction(async client => {
+    const { rows } = await client.query(`SELECT status FROM appointments WHERE id = $1 FOR UPDATE`, [id]);
+    if (!rows[0]) throw new HttpError(404, 'Không tìm thấy lịch hẹn');
+    const current = rows[0].status;
+    if (current === status) return;
+    if (!(APPT_TRANSITIONS[current] || []).includes(status)) {
+      throw new HttpError(400, `Không thể chuyển lịch hẹn từ "${APPT_LABEL[current] || current}" sang "${APPT_LABEL[status]}"`);
+    }
+    await client.query(`UPDATE appointments SET status=$1 WHERE id=$2`, [status, id]);
+  });
+}
+
 app.put('/api/appointments/:id/confirm', auth, async (req, res) => {
   try {
-    await pool.query(`UPDATE appointments SET status='da_xac_nhan' WHERE id=$1`, [req.params.id]);
+    await changeAppointmentStatus(req.params.id, 'da_xac_nhan');
     res.json({ message: 'Đã xác nhận' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { sendError(res, e); }
 });
 
 app.put('/api/appointments/:id/status', auth, async (req, res) => {
   try {
     const { status } = req.body;
-    await pool.query(`UPDATE appointments SET status=$1 WHERE id=$2`, [status, req.params.id]);
+    if (!status) return res.status(400).json({ error: 'Thiếu thông tin' });
+    if (!Object.keys(APPT_TRANSITIONS).includes(status)) {
+      return res.status(400).json({ error: 'Trạng thái không hợp lệ' });
+    }
+    await changeAppointmentStatus(req.params.id, status);
     res.json({ message: 'Đã cập nhật' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { sendError(res, e); }
 });
 
 // ── REPORTS ───────────────────────────────────────────────────
@@ -762,13 +985,13 @@ app.get('/api/reports/dashboard', auth, async (req, res) => {
       pool.query(`SELECT COUNT(*)::int AS n FROM appointments WHERE status = 'cho_xac_nhan'`),
     ]);
     res.json({
-      totalCustomers: cust.rows[0].n,
-      totalVehicles: veh.rows[0].n,
-      ordersToday: ordToday.rows[0].n,
-      revenueToday: Number(revToday.rows[0].n),
-      revenueMonth: Number(revMonth.rows[0].n),
-      lowStockParts: lowStock.rows[0].n,
-      pendingOrders: pendingOrders.rows[0].n,
+      totalCustomers:      cust.rows[0].n,
+      totalVehicles:       veh.rows[0].n,
+      ordersToday:         ordToday.rows[0].n,
+      revenueToday:        Number(revToday.rows[0].n),
+      revenueMonth:        Number(revMonth.rows[0].n),
+      lowStockParts:       lowStock.rows[0].n,
+      pendingOrders:       pendingOrders.rows[0].n,
       pendingAppointments: pendingAppts.rows[0].n,
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -782,25 +1005,20 @@ app.get('/api/reports/revenue', auth, async (req, res) => {
     if (period === 'day') {
       // Theo ngày trong tháng
       const m = month || new Date().toISOString().slice(0, 7);
-
       if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(m)) {
         return res.status(400).json({ error: 'Tháng không hợp lệ' });
       }
-
+      // Ngày cuối tháng thật (28/29/30/31) để tháng ngắn không báo lỗi,
+      // và dùng BETWEEN để tính đủ hóa đơn của ngày cuối tháng.
       const [y, mo] = m.split('-').map(Number);
       const lastDay = new Date(Date.UTC(y, mo, 0)).getUTCDate();
-
-      params = [
-        `${m}-01`,
-        `${m}-${String(lastDay).padStart(2, '0')}`
-      ];
-      
+      params = [`${m}-01`, `${m}-${String(lastDay).padStart(2, '0')}`];
       query = `
         SELECT TO_CHAR(paid_at, 'DD/MM') AS label,
                COALESCE(SUM(total),0)::bigint AS revenue,
                COUNT(*)::int AS count
         FROM invoices
-        WHERE paid_at >= $1::date AND paid_at < $2::date
+        WHERE paid_at::date BETWEEN $1::date AND $2::date
         GROUP BY label, DATE_TRUNC('day', paid_at)
         ORDER BY DATE_TRUNC('day', paid_at)
       `;
